@@ -2971,17 +2971,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                   const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
-            if (key.mul_mat_id && !tc.empty() && tc[0].warptile.size() >= 12 &&
+            if (!tc.empty() && tc[0].warptile.size() >= 12 &&
                 tc[0].warptile[10] == 32 && tc[0].warptile[7] == 16 && tc[0].warptile[8] == 16 && tc[0].warptile[9] == 16) {
-                // Upgrade small-N MUL_MAT_ID tile to 2-wave BM=64, BN=32 for 2x better latency hiding,
-                // and append a narrow BM=64, BN=16 tile (2 waves, 8 KB LDS, zero idle waves) for large-E MoEs.
-                const std::vector<uint32_t> s_id_64x32 = { 64, 64, 32, 32, 32, 32, 2, 16, 16, 16, 32, (uint32_t)device->architecture };
-                if (ggml_vk_matmul_cm1_int_shmem_support(device, s_id_64x32, true, key.type_a)) {
-                    tc[0] = { s_id_64x32, { 64, 32, 1 }, s_align };
-                }
-                const std::vector<uint32_t> xs_id_64x16 = { 64, 64, 16, 32, 32, 16, 2, 16, 16, 16, 32, (uint32_t)device->architecture };
-                if (ggml_vk_matmul_cm1_int_shmem_support(device, xs_id_64x16, true, key.type_a)) {
-                    tc.push_back({ xs_id_64x16, { 64, 16, 1 }, 16, 16 });
+                if (key.mul_mat_id) {
+                    // Upgrade small-N MUL_MAT_ID tile to 2-wave BM=64, BN=32 for 2x better latency hiding,
+                    // and append a narrow BM=64, BN=16 tile (2 waves, 8 KB LDS, zero idle waves) for large-E MoEs.
+                    const std::vector<uint32_t> s_id_64x32 = { 64, 64, 32, 32, 32, 32, 2, 16, 16, 16, 32, (uint32_t)device->architecture };
+                    if (ggml_vk_matmul_cm1_int_shmem_support(device, s_id_64x32, true, key.type_a)) {
+                        tc[0] = { s_id_64x32, { 64, 32, 1 }, s_align };
+                    }
+                    const std::vector<uint32_t> xs_id_64x16 = { 64, 64, 16, 32, 32, 16, 2, 16, 16, 16, 32, (uint32_t)device->architecture };
+                    if (ggml_vk_matmul_cm1_int_shmem_support(device, xs_id_64x16, true, key.type_a)) {
+                        tc.push_back({ xs_id_64x16, { 64, 16, 1 }, 16, 16 });
+                    }
+                } else {
+                    const std::vector<uint32_t> xs_64x16 = { 64, 64, 16, 32, 32, 16, 2, 16, 16, 16, 32, (uint32_t)device->architecture };
+                    if (ggml_vk_matmul_cm1_int_shmem_support(device, xs_64x16, false, key.type_a)) {
+                        tc.push_back({ xs_64x16, { 64, 16, 1 }, 16, 16 });
+                    }
                 }
             }
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
@@ -3641,13 +3648,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_IQ4_XS, "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_q8_1_f32_data[reduc], rm_stdq_int},
                 };
 
-                const bool use_four_rows = is_rdna3_or_4 && i >= 4;
-                const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                // With A-outer loop in mul_mat_vecq.comp, NUM_COLS >= 5 (i >= 4) on RDNA3/4
+                // avoids the 84-VGPR register cliff and doubles/quadruples wave occupancy with 1 row.
+                const bool use_one_row_high_cols = is_rdna3_or_4 && i >= 4;
                 for (const auto & shader : shaders) {
-                    // Four rows can be slower for these quants on the AMD proprietary driver.
-                    const bool use_default_rows = rdna4_amd_prop &&
-                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    const uint32_t rows = use_one_row_high_cols ? 1u : shader.default_rows;
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
@@ -6686,6 +6691,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+        (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4)) {
+        if (m <= 64 && k >= 2048) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
+    }
     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
@@ -7589,6 +7600,26 @@ static ggml_type ggml_vk_mul_mat_b_type(
 }
 
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+    const ggml_tensor * orig_src1 = src1;
+    ggml_tensor src1_flat, dst_flat;
+    // Flatten contiguous 3D/4D B against a 2D weight matrix so all batch columns share one GEMM.
+    if (src0->ne[2] == 1 && src0->ne[3] == 1 && (src1->ne[2] > 1 || src1->ne[3] > 1) &&
+        ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        src1_flat = *src1;
+        dst_flat  = *dst;
+        src1_flat.ne[1] = src1->ne[1] * src1->ne[2] * src1->ne[3];
+        src1_flat.ne[2] = 1;
+        src1_flat.ne[3] = 1;
+        src1_flat.nb[2] = src1_flat.nb[1] * src1_flat.ne[1];
+        src1_flat.nb[3] = src1_flat.nb[2];
+        dst_flat.ne[1] = dst->ne[1] * dst->ne[2] * dst->ne[3];
+        dst_flat.ne[2] = 1;
+        dst_flat.ne[3] = 1;
+        dst_flat.nb[2] = dst_flat.nb[1] * dst_flat.ne[1];
+        dst_flat.nb[3] = dst_flat.nb[2];
+        src1 = &src1_flat;
+        dst  = &dst_flat;
+    }
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -7821,27 +7852,27 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
     if (y_needs_reformat) {
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != orig_src1 ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = orig_src1;
             ctx->prealloc_y_last_k_padded = false;
         }
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != orig_src1 ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = orig_src1;
             ctx->prealloc_y_last_k_padded = false;
         }
     }
@@ -7984,9 +8015,16 @@ static vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const
         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, m, a->ne[0]) :
                          ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, b->ne[1], m, a->ne[0]);
     };
+    // On AMD RDNA3/4, Q8_1 quantization dispatch+barrier overhead exceeds MMVQ gain
+    // for small non-ID matvecs (short K <= 640 or small Q6_K M <= 1024, K <= 2560).
+    const bool amd_rdna34 = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+        (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4);
+    const bool skip_mmvq_small_dense = !indexed && amd_rdna34 &&
+        (b->ne[0] <= 640 || (a->type == GGML_TYPE_Q6_K && a->ne[1] <= 1024 && b->ne[0] <= 2560));
     vk_pipeline pipeline;
     if (ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
         ggml_vk_dim01_contiguous(b) && (b->ne[1] * b->ne[0]) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
+        !skip_mmvq_small_dense &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }

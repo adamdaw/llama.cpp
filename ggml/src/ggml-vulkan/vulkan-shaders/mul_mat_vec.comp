@@ -45,7 +45,7 @@ vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, 
 
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter)
 {
-#if K_PER_ITER == 8 && defined(MUL_MAT_ID_GROUPED)
+#if K_PER_ITER == 8
     const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
     const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
     const uint iybs = col - col%QUANT_K; // y block start index
@@ -65,7 +65,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         }
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID_GROUPED
             if (j < num_valid_cols) {
+#endif
                 const uint boff = COL_B_OFFSET(j);
 #if QUANT_R == 2
                 const vec4 bv02 = vec4(data_b_v4[(boff + iybs + iqs) / 4]);
@@ -83,7 +85,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
                     rowtmp *= dm.x;
 
                 temp[j][n] += rowtmp;
+#ifdef MUL_MAT_ID_GROUPED
             }
+#endif
         }
     }
 #else
@@ -167,29 +171,27 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
 void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
 {
-    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    const uint iqs = 0; // quant index
+    const uint iybs = col; // y block start index
+
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K; // block index
+        ibi += p.ncols;
+
+        const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID_GROUPED
-        if (j < num_valid_cols) {
+            if (j < num_valid_cols) {
 #endif
-        const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
-        const uint iqs = 0; // quant index
-        const uint iybs = col; // y block start index
-
-        const vec4 b = data_b_v4[(COL_B_OFFSET(j) + iybs + iqs) / 4];
-
-        uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint ib = (ibi + col)/QUANT_K; // block index
-            ibi += p.ncols;
-
-            const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
-
-            // matrix multiplication
-            temp[j][n] += dot(v, b);
-        }
+                const vec4 b = data_b_v4[(COL_B_OFFSET(j) + iybs + iqs) / 4];
+                temp[j][n] += dot(v, b);
 #ifdef MUL_MAT_ID_GROUPED
-        }
+            }
 #endif
+        }
     }
 }
 #endif

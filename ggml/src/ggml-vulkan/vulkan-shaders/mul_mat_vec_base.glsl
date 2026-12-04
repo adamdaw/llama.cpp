@@ -206,7 +206,11 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     }
 }
 #else
+#if USE_SUBGROUP_ADD
+shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][64];
+#else
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+#endif
 
 void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     // subgroupAdd is probably faster on devices that support it,
