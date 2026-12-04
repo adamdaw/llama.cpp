@@ -688,6 +688,63 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_IQ3_XXS)
+// 2-byte loads for IQ3_XXS blocks (98 bytes)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8;
+        const uint ib32 = ib % 8;
+
+        const uint qs = uint(data_a_packed16[ib_k].qs[ib32 * 4 + iqs]);
+        const uint signscale = pack32(u16vec2(
+            data_a_packed16[ib_k].qs[32 + 2 * ib32],
+            data_a_packed16[ib_k].qs[32 + 2 * ib32 + 1]));
+        const uint sign = bitfieldExtract(signscale, 7 * int(iqs), 7);
+        const uint sign7 = bitCount(sign) & 1u;
+
+        const ivec4 vals0 = ivec4(unpack8(iq3xxs_grid[qs & 0xFFu]));
+        const ivec4 vals1 = ivec4(unpack8(iq3xxs_grid[qs >> 8]));
+
+        const ivec4 m0 = -(ivec4(sign,      sign >> 1, sign >> 2, sign >> 3) & 1);
+        const ivec4 m1 = -(ivec4(sign >> 4, sign >> 5, sign >> 6, sign7    ) & 1);
+
+        buf_a[buf_ib].qs[2 * iqs    ] = mmq_a_store(pack32(i8vec4((vals0 ^ m0) - m0)));
+        buf_a[buf_ib].qs[2 * iqs + 1] = mmq_a_store(pack32(i8vec4((vals1 ^ m1) - m1)));
+
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPE(float(data_a_packed16[ib_k].d) * 0.5f * (0.5f + float(signscale >> 28)));
+        }
+    } else {
+        buf_a[buf_ib].qs[2 * iqs] = 0;
+        buf_a[buf_ib].qs[2 * iqs + 1] = 0;
+
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPE(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+
+    return ACC_TYPE(float(cache_a[ib_a].d) * float(cache_b.ds.x) * float(q_sum));
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;

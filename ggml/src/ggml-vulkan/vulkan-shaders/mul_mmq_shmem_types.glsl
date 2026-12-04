@@ -65,7 +65,7 @@ struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPE d;
 };
-#elif defined(DATA_A_IQ3_S)
+#elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
 #define QUANT_R_MMQ 2
 struct block_a_cache {
     int32_t qs[8];

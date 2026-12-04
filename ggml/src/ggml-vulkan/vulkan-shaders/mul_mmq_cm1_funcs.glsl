@@ -504,6 +504,44 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_IQ3_XXS)
+
+struct block_a_prefetch {
+    uint32_t qs;
+    uint32_t signscale;
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.qs = uint(data_a_packed16[ib_k].qs[4 * ib32 + loadr]);
+    blk.signscale = pack32(u16vec2(
+        data_a_packed16[ib_k].qs[32 + 2 * ib32],
+        data_a_packed16[ib_k].qs[32 + 2 * ib32 + 1]));
+    blk.d = data_a_packed16[ib_k].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint sign = bitfieldExtract(blk.signscale, 7 * int(loadr), 7);
+    const uint sign7 = bitCount(sign) & 1u;
+    const ivec4 vals0 = ivec4(unpack8(iq3xxs_grid[blk.qs & 0xFFu]));
+    const ivec4 vals1 = ivec4(unpack8(iq3xxs_grid[blk.qs >> 8]));
+
+    const ivec4 m0 = -(ivec4(sign,      sign >> 1, sign >> 2, sign >> 3) & 1);
+    const ivec4 m1 = -(ivec4(sign >> 4, sign >> 5, sign >> 6, sign7    ) & 1);
+
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = pack32(i8vec4((vals0 ^ m0) - m0));
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+
+    if (loadr == 0) {
+        const float db = float(blk.d) * 0.5f * (0.5f + float(blk.signscale >> 28));
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? db : 0.0f;
+    }
+}
+
 #endif
 
 // ===== B-side: load and store =====
@@ -540,11 +578,13 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 // ===== Framework macros =====
 
 #ifdef MUL_MAT_ID
+#define B_IN_BOUNDS (buf_ib < _ne1)
 #define B_IB_CALC                                                                               \
             const u16vec2 row_idx = row_ids[buf_ib];                                            \
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK                        \
                           + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
+#define B_IN_BOUNDS (buf_ib < BN)
 #define B_IB_CALC                                                                               \
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
 #endif
@@ -563,7 +603,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }                                                                                           \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
-        if (buf_ib < BN) {                                                                      \
+        if (B_IN_BOUNDS) {                                                                      \
             B_IB_CALC                                                                           \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
@@ -586,7 +626,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = ((blk) + ks * BK < end_k) && B_IN_BOUNDS;                \
                 block_b_to_shmem(pre_b[li * BK_STEP + ks], buf_ib, ks, loadr_b, in_bounds);     \
             }                                                                                   \
         }                                                                                       \

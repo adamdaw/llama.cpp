@@ -16,7 +16,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #define K_PER_ITER 16
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS)
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ4_XS)
 #define K_PER_ITER 32
 #else
 #error unimplemented
@@ -31,8 +31,13 @@ vec2 cache_b_ds;
 
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID_GROUPED
+        if (j < num_valid_cols) {
+        const uint b_block_idx = col / QUANT_K_Q8_1 + col_b_offsets[j];
+#else
         // Preload data_b block
         const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
+#endif
         const uint b_block_idx_outer = b_block_idx / 4;
         const uint b_block_idx_inner = b_block_idx % 4;
         cache_b_ds = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
@@ -71,6 +76,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 
             temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
         }
+#ifdef MUL_MAT_ID_GROUPED
+        }
+#endif
     }
 }
 
@@ -80,6 +88,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
+#ifdef MUL_MAT_ID_GROUPED
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        col_b_offsets[j] /= QUANT_K_Q8_1;
+    }
+#endif
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -97,6 +110,13 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
+#ifdef MUL_MAT_ID_GROUPED
+    while (num_iters > 0) {
+        iter(temp, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        num_iters--;
+    }
+#else
     while (num_iters >= 4) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < 4; ++k) {
@@ -119,11 +139,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters > 0) {
         iter(temp, first_row, num_rows, col, b_qs_idx);
     }
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
 void main() {
+#ifdef MUL_MAT_ID_GROUPED
+    if (gl_WorkGroupID.y >= uint(data_ids[0])) {
+        return;
+    }
+#endif
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
 #ifdef NEEDS_INIT_IQ_SHMEM
