@@ -61,8 +61,10 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 uint col_b_offsets[NUM_COLS];
 uint num_valid_cols;
 #define COL_B_OFFSET(j) col_b_offsets[j]
-#else
+#elif defined(MUL_MAT_ID)
 #define COL_B_OFFSET(j) ((j)*p.batch_stride_b + b_offset)
+#else
+#define COL_B_OFFSET(j) ((j)*p.stride_b + b_offset)
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -149,9 +151,17 @@ uint get_col_d_offset(const uint row_base, const uint j) {
     const uint packed = uint(data_ids[row_base + j]);
     return (packed & 0xFFFFu) * p.stride_d + (packed >> 16) * p.batch_stride_d;
 }
+uint get_col_scale_idx(const uint row_base, const uint j) {
+    const uint packed = uint(data_ids[row_base + j]);
+    return (packed >> 16) * p.nei0 + (packed & 0xFFFFu);
+}
 #define COL_D_OFFSET(j) get_col_d_offset(d_offset, (j))
-#else
+#define COL_SCALE_IDX(j) get_col_scale_idx(d_offset, (j))
+#elif defined(MUL_MAT_ID)
 #define COL_D_OFFSET(j) ((j)*p.batch_stride_d + d_offset)
+#define COL_SCALE_IDX(j) (gl_GlobalInvocationID.y)
+#else
+#define COL_D_OFFSET(j) ((j)*p.stride_d + d_offset)
 #endif
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
@@ -181,11 +191,11 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                         temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
                     }
                     if (expert_skip) {
@@ -260,11 +270,11 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                         temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
                     }
                     if (expert_skip) {
@@ -325,11 +335,11 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                         tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[expert_i0]);
                     }
                     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                        const uint expert_i0 = gl_GlobalInvocationID.y;
+                        const uint expert_i0 = COL_SCALE_IDX(j);
                         tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[expert_i0]);
                     }
                     if (expert_skip) {

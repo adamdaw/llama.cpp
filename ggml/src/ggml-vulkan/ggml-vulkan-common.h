@@ -366,6 +366,15 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
 
 template <typename T>
 inline void ggml_vk_dispatch_pipeline_indirect(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, vk::ArrayProxy<const vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, const vk_buffer& indirect_buf, vk::DeviceSize indirect_offset) {
+#ifdef GGML_VULKAN_CODEGEN
+    if (ctx->epilogue && pipeline == ctx->epilogue->pipeline && descriptor_buffer_infos.size() < pipeline->parameter_count) {
+        vk_epilogue_dispatch_args & args = ctx->epilogue_args;
+        ggml_vk_codegen_dispatch_args(ctx, push_constant_data(push_constants), push_constant_size(push_constants),
+                                      descriptor_buffer_infos, *ctx->epilogue, args);
+        ggml_vk_dispatch_pipeline_indirect(ctx, subctx, pipeline, args.buffers, args.push_constants, indirect_buf, indirect_offset);
+        return;
+    }
+#endif
     GGML_ASSERT(ctx->descriptor_set_idx < ctx->descriptor_sets.size());
     GGML_ASSERT(descriptor_buffer_infos.size() <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(pipeline->parameter_count == descriptor_buffer_infos.size());

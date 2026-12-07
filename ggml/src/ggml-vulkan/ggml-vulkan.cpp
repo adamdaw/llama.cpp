@@ -8135,7 +8135,7 @@ static vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const
     const bool amd_rdna34 = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
         (ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4);
     const bool skip_mmvq_small_dense = !indexed && amd_rdna34 &&
-        (b->ne[0] <= 640 || (a->type == GGML_TYPE_Q6_K && a->ne[1] <= 1024 && b->ne[0] <= 2560));
+        ((b->ne[0] <= 640 && a->ne[1] <= 4096) || (a->type == GGML_TYPE_Q6_K && a->ne[1] <= 1024 && b->ne[0] <= 2560));
     vk_pipeline pipeline;
     if (ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
         ggml_vk_dim01_contiguous(b) && (b->ne[1] * b->ne[0]) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
@@ -8183,10 +8183,11 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const uint64_t r2 = ne12 / ne02;
     const uint64_t r3 = ne13 / ne03;
 
-    // batch_n indicates that we need to compute a few vector results, and this assumes
-    // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
-    GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
-    bool batch_n = ne11 > 1;
+    // batch_n indicates that we need to compute a few vector results. For F32/F16/BF16,
+    // mul_mat_vec.comp uses stride_b/stride_d for columns and batch_stride_* for ne12*ne13.
+    const bool batch_n = ne11 > 1;
+    const bool batch_n_with_z = batch_n && ne12 * ne13 > 1;
+    GGML_ASSERT(!batch_n_with_z || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
@@ -8312,10 +8313,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
-    uint32_t stride_batch_x = batch_n ? 0 : (qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0));
-    uint32_t stride_batch_y = batch_n ? ne10 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
-    uint32_t stride_batch_d = batch_n ? ne20 : (ne20*ne21);
+    // For batch_n with ne12*ne13==1, overload batch_strides for quantized shaders;
+    // when ne12*ne13>1 (non-quantized mul_mat_vec.comp), use true batch strides since COL_*_OFFSET uses stride_b/stride_d.
+    const bool overload_batch_stride = batch_n && !batch_n_with_z;
+    uint32_t stride_batch_x = overload_batch_stride ? 0 : (qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0));
+    uint32_t stride_batch_y = overload_batch_stride ? ne10 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
+    uint32_t stride_batch_d = overload_batch_stride ? ne20 : (ne20*ne21);
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
@@ -8911,9 +8914,12 @@ static vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx,
         get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         return VK_MUL_MAT_VEC_TRANSPOSED;
     }
-    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
-    // when ne12 and ne13 are one.
-    if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
+    // mul_mat_vec supports batching ne12*ne13 when ne11==1, treating ne11 as the batch size (up to max_cols)
+    // when ne12*ne13==1, or both simultaneously for tiny-M F32/F16/BF16 batched matvecs.
+    const bool tiny_m_batched_nonquant =
+        dst->ne[0] <= 64 && dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) &&
+        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+    if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1) || tiny_m_batched_nonquant) &&
         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
         return VK_MUL_MAT_VEC;
     }
@@ -9343,6 +9349,63 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     ctx->prealloc_split_k_need_sync = true;
 }
 
+static vk_pipeline ggml_vk_mmvid_grouped_pipeline(
+        ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool quantize_y,
+        uint32_t & group_cols_out, uint64_t & max_tiles_out) {
+    group_cols_out = 0;
+    max_tiles_out = 0;
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * ids  = dst->src[2];
+    const uint64_t nei0 = ids->ne[0];
+    const uint64_t nei1 = ids->ne[1];
+    if (nei1 < 2 || ctx->device->pipeline_count_experts == nullptr ||
+        ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
+        return nullptr;
+    }
+    static const int64_t group_cols_env = []() -> int64_t {
+        const char * env = getenv("GGML_VK_MMVID_GROUP_COLS");
+        if (env && env[0] != '\0') {
+            return strtol(env, nullptr, 10);
+        }
+        return -1; // auto (enable where indirect grouped MMVID beats ungrouped)
+    }();
+    uint32_t group_cols = 0;
+    uint32_t group_idx = 0;
+    if (group_cols_env == 0) {
+        return nullptr;
+    } else if (group_cols_env == 2) {
+        group_cols = 2; group_idx = 0;
+    } else if (group_cols_env == 4) {
+        group_cols = 4; group_idx = 1;
+    } else if (group_cols_env == 8) {
+        group_cols = 8; group_idx = 2;
+    } else if (nei1 >= 2 && nei1 <= 8 && quantize_y) {
+        if (src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0 ||
+            src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K  || src0->type == GGML_TYPE_Q6_K) {
+            group_cols = 2; group_idx = 0;
+        } else if (src0->type == GGML_TYPE_IQ4_XS) {
+            group_cols = 4; group_idx = 1;
+        }
+    }
+    if (group_cols == 0) {
+        return nullptr;
+    }
+    vk_pipeline pipe = ggml_vk_get_dequantize_mul_mat_vec_id_grouped(
+        ctx, src0->type, quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_F32, group_idx, src0->ne[1], src0->ne[0]);
+    if (pipe == nullptr) {
+        return nullptr;
+    }
+    const uint64_t n_as = src0->ne[2];
+    const uint64_t total_rows = nei0 * nei1;
+    const uint64_t max_tiles = std::min(n_as, total_rows) + total_rows / group_cols;
+    if (max_tiles == 0 || max_tiles > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return nullptr;
+    }
+    group_cols_out = group_cols;
+    max_tiles_out = max_tiles;
+    return pipe;
+}
+
 static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -9436,32 +9499,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     // Grouped-expert dispatch for batched MMVID (nei1 >= 2): packs tokens per expert
     // via count_experts.comp and evaluates up to group_cols tokens per weight load in 1 dispatch.
-    static const int64_t group_cols_env = []() -> int64_t {
-        const char * env = getenv("GGML_VK_MMVID_GROUP_COLS");
-        if (env && env[0] != '\0') {
-            return strtol(env, nullptr, 10);
-        }
-        return -1; // auto (enable where indirect grouped MMVID beats ungrouped)
-    }();
     uint32_t group_cols = 0;
-    uint32_t group_idx = 0;
-    if (group_cols_env == 0) {
-        group_cols = 0;
-    } else if (group_cols_env == 2) {
-        group_cols = 2; group_idx = 0;
-    } else if (group_cols_env == 4) {
-        group_cols = 4; group_idx = 1;
-    } else if (group_cols_env == 8) {
-        group_cols = 8; group_idx = 2;
-    } else if (nei1 >= 2 && nei1 <= 8 && quantize_y) {
-        // Empirical sweet spot with dispatchIndirect on RDNA 3.5: Q5_0/IQ4_XS Q8_1
-        // benefit from cross-token expert weight sharing without losing wave occupancy.
-        if (src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0) {
-            group_cols = 2; group_idx = 0;
-        } else if (src0->type == GGML_TYPE_IQ4_XS) {
-            group_cols = 4; group_idx = 1;
-        }
-    }
     vk_pipeline dmmv_grouped = nullptr;
     const uint64_t n_as = src0->ne[2];
     uint64_t max_tiles = 0;
@@ -9469,21 +9507,14 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     uint32_t indirect_offset = 0;
     size_t expert_data_size = 0;
     bool use_grouped = false;
-    if (nei1 >= 2 && group_cols > 0 && !ctx->epilogue &&
-        (fusion_flags & (MAT_VEC_FUSION_FLAGS_SCALE0 | MAT_VEC_FUSION_FLAGS_SCALE1)) == 0 &&
-        ctx->device->pipeline_count_experts != nullptr) {
-        dmmv_grouped = ggml_vk_get_dequantize_mul_mat_vec_id_grouped(
-            ctx, src0->type, quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_F32, group_idx, ne01, ne00);
+    if ((fusion_flags & (MAT_VEC_FUSION_FLAGS_SCALE0 | MAT_VEC_FUSION_FLAGS_SCALE1)) == 0) {
+        dmmv_grouped = ggml_vk_mmvid_grouped_pipeline(ctx, dst, quantize_y, group_cols, max_tiles);
         if (dmmv_grouped != nullptr) {
-            const uint64_t total_rows = nei0 * nei1;
-            max_tiles = std::min(n_as, total_rows) + total_rows / group_cols;
-            if (max_tiles > 0 && max_tiles <= ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
-                row_ids_offset = 1 + 2 * max_tiles;
-                const uint64_t row_map_words = row_ids_offset + max_tiles * group_cols;
-                indirect_offset = (uint32_t)row_map_words;
-                expert_data_size = sizeof(uint32_t) * (row_map_words + 3u);
-                use_grouped = true;
-            }
+            row_ids_offset = 1 + 2 * max_tiles;
+            const uint64_t row_map_words = row_ids_offset + max_tiles * group_cols;
+            indirect_offset = (uint32_t)row_map_words;
+            expert_data_size = sizeof(uint32_t) * (row_map_words + 3u);
+            use_grouped = true;
         }
     }
 
@@ -9519,8 +9550,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 #ifdef GGML_VULKAN_CODEGEN
         if (ctx->epilogue) {
             // the fused nodes are a generated epilogue: use the mat-vec shader with it spliced in
-            GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
-            dmmv = ctx->epilogue->pipeline;
+            if (use_grouped) {
+                GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv_grouped.get());
+                dmmv_grouped = ctx->epilogue->pipeline;
+            } else {
+                GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
+                dmmv = ctx->epilogue->pipeline;
+            }
         }
 #endif
         if (use_grouped) {
@@ -17202,20 +17238,17 @@ static bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgra
     }
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
-    if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != nullptr && node->src[2]->ne[1] >= 2 &&
-        node->src[2]->ne[1] <= 8 && ctx->device->pipeline_count_experts != nullptr) {
-        const ggml_type st = node->src[0]->type;
-        if (st == GGML_TYPE_NVFP4 || st == GGML_TYPE_Q8_0 || st == GGML_TYPE_Q5_0 || st == GGML_TYPE_IQ4_XS) {
-            const char * env = getenv("GGML_VK_MMVID_GROUP_COLS");
-            if (!env || env[0] == '\0' || strtol(env, nullptr, 10) != 0) {
-                return false;
-            }
-        }
-    }
     vk_pipeline anchor;
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            uint32_t gcols = 0;
+            uint64_t mtiles = 0;
+            if (vk_pipeline grouped = ggml_vk_mmvid_grouped_pipeline(ctx, node, quantize_y, gcols, mtiles)) {
+                anchor = grouped;
+            }
+        }
     } else {
         bool partials_fit;
         if (ggml_vk_add_rms_partials(ctx, cgraph, node_idx, ep.n_nodes, &ep, partials_fit) && partials_fit) {
