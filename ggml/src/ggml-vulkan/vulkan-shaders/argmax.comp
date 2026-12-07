@@ -9,15 +9,110 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+#if defined(MULTIPASS1)
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {uint data_d[];};
+#elif defined(MULTIPASS2)
+layout (binding = 0) readonly buffer A {uint data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+#else
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 
 shared FLOAT_TYPE tmpmax[BLOCK_SIZE];
 shared uint tmp[BLOCK_SIZE];
 
+bool better(FLOAT_TYPE val, uint idx, FLOAT_TYPE best_val, uint best_idx) {
+    if (best_idx == 0xFFFFFFFFu) {
+        return idx != 0xFFFFFFFFu;
+    }
+    if (idx == 0xFFFFFFFFu) {
+        return false;
+    }
+    return (val > best_val) || (val == best_val && idx < best_idx);
+}
+
 void main() {
+#if defined(MULTIPASS1)
+    const uint row = gl_WorkGroupID.y;
+    const uint chunk = gl_WorkGroupID.x;
+    const uint n_chunks = gl_NumWorkGroups.x;
+    const uint col = gl_LocalInvocationID.x;
+
+    if (row >= p.KY) {
+        return;
+    }
+
+    const uint base = row * p.KX;
+    const uint stride = n_chunks * BLOCK_SIZE;
+    FLOAT_TYPE amax = FLOAT_TYPE(0.0);
+    uint acol = 0xFFFFFFFFu;
+
+    for (uint i = chunk * BLOCK_SIZE + col; i < p.KX; i += stride) {
+        FLOAT_TYPE val = FLOAT_TYPE(data_a[base + i]);
+        if (better(val, i, amax, acol)) {
+            amax = val;
+            acol = i;
+        }
+    }
+
+    tmp[col] = acol;
+    tmpmax[col] = amax;
+
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (col < s) {
+            if (better(tmpmax[col + s], tmp[col + s], tmpmax[col], tmp[col])) {
+                tmpmax[col] = tmpmax[col + s];
+                tmp[col] = tmp[col + s];
+            }
+        }
+        barrier();
+    }
+
+    if (col == 0) {
+        const uint out_idx = (row * n_chunks + chunk) * 2u;
+        data_d[out_idx] = floatBitsToUint(float(tmpmax[0]));
+        data_d[out_idx + 1u] = tmp[0];
+    }
+#elif defined(MULTIPASS2)
+    const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint col = gl_LocalInvocationID.x;
+
+    if (row >= p.KY) {
+        return;
+    }
+
+    const uint n_chunks = p.KX;
+    FLOAT_TYPE amax = FLOAT_TYPE(0.0);
+    uint acol = 0xFFFFFFFFu;
+    if (col < n_chunks) {
+        const uint in_idx = (row * n_chunks + col) * 2u;
+        amax = FLOAT_TYPE(uintBitsToFloat(data_a[in_idx]));
+        acol = data_a[in_idx + 1u];
+    }
+
+    tmp[col] = acol;
+    tmpmax[col] = amax;
+
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (col < s) {
+            if (better(tmpmax[col + s], tmp[col + s], tmpmax[col], tmp[col])) {
+                tmpmax[col] = tmpmax[col + s];
+                tmp[col] = tmp[col + s];
+            }
+        }
+        barrier();
+    }
+
+    if (col == 0) {
+        data_d[row] = D_TYPE(tmp[0] == 0xFFFFFFFFu ? 0u : tmp[0]);
+    }
+#else
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint col = gl_LocalInvocationID.x;
 
@@ -57,4 +152,5 @@ void main() {
     if (col == 0) {
         data_d[row] = D_TYPE(tmp[0]);
     }
+#endif
 }

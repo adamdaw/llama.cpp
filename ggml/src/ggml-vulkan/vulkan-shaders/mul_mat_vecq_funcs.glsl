@@ -157,6 +157,73 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
+#if defined(DATA_A_NVFP4)
+// 4-byte aligned loads for nvfp4 blocks (36 bytes: 4x ue4m3 scales + 32 bytes qs = 64 weights).
+// Each K_PER_ITER=16 call maps to one exact 16-weight sub-block (2 Q8_1 blocks per block_nvfp4).
+i32vec4 repack4(uint ib, uint iqs) {
+    const uint ib_nv = ib >> 1;
+    const uint sub = ((ib & 1u) << 1) | iqs;
+    const uint w0 = data_a_packed32[ib_nv].qs[sub * 2u];
+    const uint w1 = data_a_packed32[ib_nv].qs[sub * 2u + 1u];
+
+    const u8vec4 i0 = unpack8( w0       & 0x0F0F0F0Fu);
+    const u8vec4 i1 = unpack8( w1       & 0x0F0F0F0Fu);
+    const u8vec4 i2 = unpack8((w0 >> 4) & 0x0F0F0F0Fu);
+    const u8vec4 i3 = unpack8((w1 >> 4) & 0x0F0F0F0Fu);
+
+    return i32vec4(
+        pack32(i8vec4(kvalues_mxfp4[i0.x], kvalues_mxfp4[i0.y], kvalues_mxfp4[i0.z], kvalues_mxfp4[i0.w])),
+        pack32(i8vec4(kvalues_mxfp4[i1.x], kvalues_mxfp4[i1.y], kvalues_mxfp4[i1.z], kvalues_mxfp4[i1.w])),
+        pack32(i8vec4(kvalues_mxfp4[i2.x], kvalues_mxfp4[i2.y], kvalues_mxfp4[i2.z], kvalues_mxfp4[i2.w])),
+        pack32(i8vec4(kvalues_mxfp4[i3.x], kvalues_mxfp4[i3.y], kvalues_mxfp4[i3.z], kvalues_mxfp4[i3.w])));
+}
+
+float get_d_scale(uint ib, uint iqs) {
+    const uint ib_nv = ib >> 1;
+    const uint sub = ((ib & 1u) << 1) | iqs;
+    return ue4m3_to_fp32(data_a[ib_nv].d[sub]) * 0.5;
+}
+
+struct a_tile {
+    i32vec4 qs;
+    float d_scale;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    return a_tile(repack4(ib_a, iqs), get_d_scale(ib_a, iqs));
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d_scale * float(q_sum));
+}
+
+#define MMVQ_HAS_A_OUTER
+void mmvq_dot_product_cols(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint n, const uint ib_a, const uint col, const uint b_qs_idx) {
+    const i32vec4 qs_a = repack4(ib_a, b_qs_idx);
+    const float d_scale = get_d_scale(ib_a, b_qs_idx);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID_GROUPED
+        if (j < num_valid_cols) {
+#endif
+        load_b_col(j, col, b_qs_idx);
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
+        temp[j][n] += FLOAT_TYPE(float(cache_b_ds.x) * d_scale * float(q_sum));
+#ifdef MUL_MAT_ID_GROUPED
+        }
+#endif
+    }
+}
+#endif
+
 #if defined(DATA_A_Q2_0)
 struct a_tile {
     i32vec4 qs;
