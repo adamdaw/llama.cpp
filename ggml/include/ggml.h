@@ -260,7 +260,8 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_Q3_NL   = 44, // Block-64 Lloyd-Max 3-bit non-linear (2x fp16 d + 2-bit mag + 1-bit sign)
+        GGML_TYPE_COUNT   = 45,
     };
 
     // [TAG_GGML_PREC]

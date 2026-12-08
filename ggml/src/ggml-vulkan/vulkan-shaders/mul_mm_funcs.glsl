@@ -477,6 +477,27 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         store_a(col, k_pair, d * (FLOAT_TYPEV2(bits & 3u, (bits >> 2u) & 3u) - FLOAT_TYPEV2(1.0f)));
         store_a(col, k_pair + 1, d * (FLOAT_TYPEV2((bits >> 4u) & 3u, bits >> 6u) - FLOAT_TYPEV2(1.0f)));
+    } else if (MmTypeA == GGML_TYPE_Q3_NL) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+
+        const uint ib  = idx / 16u;
+        const uint iqs = idx & 0xfu;
+        const uint h   = iqs >> 3u;
+        const uint sub = iqs >> 2u;
+
+        const float d = (h == 0u ? float(a_q3_nl.data[ib].d.x) : float(a_q3_nl.data[ib].d.y)) * (1.0f / 120.0f);
+        const uint m8 = (a_q3_nl.data[ib].qm[sub] >> (8u * (iqs & 3u))) & 0xFFu;
+        const uint s4 = (a_q3_nl.data[ib].qs[h]   >> (4u * (iqs & 7u))) & 0xFu;
+        const uint MAG_LUT = 0x784B2A0Eu;
+
+        const float v0 = float((MAG_LUT >> (( m8        & 3u) << 3u)) & 0xFFu) * (((s4 & 1u) != 0u) ? -d : d);
+        const float v1 = float((MAG_LUT >> (((m8 >> 2u) & 3u) << 3u)) & 0xFFu) * (((s4 & 2u) != 0u) ? -d : d);
+        const float v2 = float((MAG_LUT >> (((m8 >> 4u) & 3u) << 3u)) & 0xFFu) * (((s4 & 4u) != 0u) ? -d : d);
+        const float v3 = float((MAG_LUT >> (((m8 >> 6u) & 3u) << 3u)) & 0xFFu) * (((s4 & 8u) != 0u) ? -d : d);
+
+        store_a(col, k_pair,     FLOAT_TYPEV2(v0, v1));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(v2, v3));
     } else if (MmTypeA == GGML_TYPE_Q2_K) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
         const uint k_pair = row * mm_load_vec_a() / 2;

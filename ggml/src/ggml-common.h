@@ -226,6 +226,14 @@ typedef struct {
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
+#define QK_Q3_NL 64
+typedef struct {
+    ggml_half d[2];   // 4 bytes: d[0] for weights 0..31, d[1] for weights 32..63 (scaled by 120)
+    uint32_t  qm[4];  // 16 bytes: 2-bit Lloyd-Max magnitude index (0..3 -> {14,42,75,120}), 16 weights/word
+    uint32_t  qs[2];  // 8 bytes: 1-bit sign (0=+, 1=-), 32 weights/word
+} block_q3_nl;
+static_assert(sizeof(block_q3_nl) == 2*sizeof(ggml_half) + 4*sizeof(uint32_t) + 2*sizeof(uint32_t), "wrong q3_nl block size/padding");
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta

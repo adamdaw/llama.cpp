@@ -155,6 +155,38 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_Q3_NL)
+float q3_nl_val(uint ib, uint idx, uint a_offset) {
+    const uint MAG_LUT = 0x784B2A0Eu;
+    const uint h = idx >> 5u;
+    const uint sub = idx >> 4u;
+    const uint m = (data_a[a_offset + ib].qm[sub] >> (2u * (idx & 15u))) & 3u;
+    const float mag = float((MAG_LUT >> (m << 3u)) & 0xFFu);
+    const float d = (h == 0u ? float(data_a[a_offset + ib].d.x) : float(data_a[a_offset + ib].d.y)) * (1.0f / 120.0f);
+    const bool neg = ((data_a[a_offset + ib].qs[h] >> (idx & 31u)) & 1u) != 0u;
+    return neg ? (-mag * d) : (mag * d);
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(q3_nl_val(ib, iqs, a_offset), q3_nl_val(ib, iqs + 1u, a_offset));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint MAG_LUT = 0x784B2A0Eu;
+    const uint h = iqs >> 5u;
+    const uint sub = iqs >> 4u;
+    const uint m8 = (data_a[a_offset + ib].qm[sub] >> (2u * (iqs & 15u))) & 0xFFu;
+    const uint s4 = (data_a[a_offset + ib].qs[h] >> (iqs & 31u)) & 0xFu;
+    const float d = (h == 0u ? float(data_a[a_offset + ib].d.x) : float(data_a[a_offset + ib].d.y)) * (1.0f / 120.0f);
+    const float v0 = float((MAG_LUT >> (( m8        & 3u) << 3u)) & 0xFFu) * (((s4 & 1u) != 0u) ? -d : d);
+    const float v1 = float((MAG_LUT >> (((m8 >> 2u) & 3u) << 3u)) & 0xFFu) * (((s4 & 2u) != 0u) ? -d : d);
+    const float v2 = float((MAG_LUT >> (((m8 >> 4u) & 3u) << 3u)) & 0xFFu) * (((s4 & 4u) != 0u) ? -d : d);
+    const float v3 = float((MAG_LUT >> (((m8 >> 6u) & 3u) << 3u)) & 0xFFu) * (((s4 & 8u) != 0u) ? -d : d);
+    return vec4(v0, v1, v2, v3);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib32 = iqs / 32;

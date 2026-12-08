@@ -1,0 +1,33 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_q3_nl data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
+
+    const uint tid = gl_LocalInvocationID.x % 64;
+    const uint il  = tid / 4; // 0..15 (group of 4 weights)
+    const uint ir  = tid % 4; // 0..3 (block within group i)
+    const uint ib  = 4*i + ir;
+    if (ib >= p.nel / QUANT_K_Q3_NL) {
+        return;
+    }
+
+    const uint b_idx = 256*i + QUANT_K_Q3_NL*ir + 4*il;
+    const uint h   = il >> 3u;
+    const uint sub = il >> 2u;
+    const uint m8  = (data_a[ib].qm[sub] >> (8u * (il & 3u))) & 0xFFu;
+    const uint s4  = (data_a[ib].qs[h]   >> (4u * (il & 7u))) & 0xFu;
+    const float d  = (h == 0u ? float(data_a[ib].d.x) : float(data_a[ib].d.y)) * (1.0f / 120.0f);
+    const uint MAG_LUT = 0x784B2A0Eu;
+
+    data_b[b_idx    ] = D_TYPE(float((MAG_LUT >> (( m8        & 3u) << 3u)) & 0xFFu) * (((s4 & 1u) != 0u) ? -d : d));
+    data_b[b_idx + 1] = D_TYPE(float((MAG_LUT >> (((m8 >> 2u) & 3u) << 3u)) & 0xFFu) * (((s4 & 2u) != 0u) ? -d : d));
+    data_b[b_idx + 2] = D_TYPE(float((MAG_LUT >> (((m8 >> 4u) & 3u) << 3u)) & 0xFFu) * (((s4 & 4u) != 0u) ? -d : d));
+    data_b[b_idx + 3] = D_TYPE(float((MAG_LUT >> (((m8 >> 6u) & 3u) << 3u)) & 0xFFu) * (((s4 & 8u) != 0u) ? -d : d));
+}

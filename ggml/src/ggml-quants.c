@@ -620,6 +620,76 @@ void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGM
     }
 }
 
+static const int8_t kvalues_q3_nl_mag[4] = { 14, 42, 75, 120 };
+
+void quantize_row_q3_nl_ref(const float * GGML_RESTRICT x, block_q3_nl * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_Q3_NL == 0);
+    const int64_t nb = k / QK_Q3_NL;
+    // Decision boundaries (midpoints of {14, 42, 75, 120}): 28, 58.5, 97.5
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * QK_Q3_NL;
+        y[i].qm[0] = y[i].qm[1] = y[i].qm[2] = y[i].qm[3] = 0;
+        y[i].qs[0] = y[i].qs[1] = 0;
+        for (int h = 0; h < 2; ++h) {
+            const float * xh = xb + h * 32;
+            float sum2 = 0.0f;
+            for (int j = 0; j < 32; ++j) sum2 += xh[j] * xh[j];
+            if (sum2 == 0.0f) {
+                y[i].d[h] = GGML_FP32_TO_FP16(0.0f);
+                continue;
+            }
+            float d = 2.152f * sqrtf(sum2 / 32.0f) / 120.0f;
+            for (int iter = 0; iter < 3; ++iter) {
+                float num = 0.0f, den = 0.0f;
+                const float inv_d = 1.0f / (d + 1e-30f);
+                for (int j = 0; j < 32; ++j) {
+                    const float ax = fabsf(xh[j]) * inv_d;
+                    uint8_t m = ax < 28.0f ? 0u : (ax < 58.5f ? 1u : (ax < 97.5f ? 2u : 3u));
+                    const float c = (float)kvalues_q3_nl_mag[m];
+                    num += fabsf(xh[j]) * c;
+                    den += c * c;
+                }
+                d = num / (den + 1e-30f);
+            }
+            // Store d*120 in fp16 for full mantissa precision, then re-assign indices against quantized d
+            const ggml_half dh = GGML_FP32_TO_FP16(d * 120.0f);
+            y[i].d[h] = dh;
+            const float d_eff = GGML_FP16_TO_FP32(dh) * (1.0f / 120.0f);
+            const float inv_d = d_eff > 0.0f ? (1.0f / d_eff) : 0.0f;
+            uint32_t qs_h = 0;
+            uint32_t qm0 = 0, qm1 = 0;
+            for (int j = 0; j < 32; ++j) {
+                const float v = xh[j];
+                const float ax = fabsf(v) * inv_d;
+                const uint32_t m = ax < 28.0f ? 0u : (ax < 58.5f ? 1u : (ax < 97.5f ? 2u : 3u));
+                if (v < 0.0f) qs_h |= (1u << j);
+                if (j < 16) qm0 |= (m << (2 * j));
+                else        qm1 |= (m << (2 * (j - 16)));
+            }
+            y[i].qm[h * 2 + 0] = qm0;
+            y[i].qm[h * 2 + 1] = qm1;
+            y[i].qs[h] = qs_h;
+        }
+    }
+}
+
+void dequantize_row_q3_nl(const block_q3_nl * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_Q3_NL == 0);
+    const int64_t nb = k / QK_Q3_NL;
+    for (int64_t i = 0; i < nb; ++i) {
+        float * yb = y + i * QK_Q3_NL;
+        for (int h = 0; h < 2; ++h) {
+            const float d = GGML_FP16_TO_FP32(x[i].d[h]) * (1.0f / 120.0f);
+            const uint32_t qs_h = x[i].qs[h];
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t m = (x[i].qm[h * 2 + (j >> 4)] >> (2 * (j & 15))) & 3u;
+                const float mag = (float)kvalues_q3_nl_mag[m];
+                yb[h * 32 + j] = ((qs_h >> j) & 1u) ? (-mag * d) : (mag * d);
+            }
+        }
+    }
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -2325,6 +2395,12 @@ size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
     GGML_UNUSED(quant_weights);
     quantize_row_f8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_F8_E4M3, n_per_row);
+}
+
+size_t quantize_q3_nl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_q3_nl_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_Q3_NL, n_per_row);
 }
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
@@ -5668,6 +5744,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 for (size_t i = 0; i < nb; ++i) {
                     if ((q[i].bits & 0x7F) == 0x7F) {
                         fprintf(stderr, "%s: found NaN at index %zu in row of %zu F8_E4M3 values\n", __func__, i, nb);
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_Q3_NL:
+            {
+                const block_q3_nl * q = (const block_q3_nl *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!isfinite(GGML_FP16_TO_FP32(q[i].d[0])) || !isfinite(GGML_FP16_TO_FP32(q[i].d[1]))) {
                         return false;
                     }
                 }

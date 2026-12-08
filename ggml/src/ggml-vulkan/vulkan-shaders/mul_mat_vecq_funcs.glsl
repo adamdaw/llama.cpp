@@ -224,6 +224,81 @@ void mmvq_dot_product_cols(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
 }
 #endif
 
+#if defined(DATA_A_Q3_NL)
+// 4-byte aligned loads for q3_nl blocks (28 bytes: 2x fp16 d + 4x uint32 qm + 2x uint32 qs = 64 weights).
+// Each K_PER_ITER=16 call maps to one 16-weight sub-block (2 Q8_1 blocks per block_q3_nl).
+int32_t q3_nl_pack4(const uint m8, const uint s4) {
+    const uint MAG_LUT = 0x784B2A0Eu;
+    const int32_t m0 = int32_t((MAG_LUT >> (( m8        & 3u) << 3u)) & 0xFFu);
+    const int32_t m1 = int32_t((MAG_LUT >> (((m8 >> 2u) & 3u) << 3u)) & 0xFFu);
+    const int32_t m2 = int32_t((MAG_LUT >> (((m8 >> 4u) & 3u) << 3u)) & 0xFFu);
+    const int32_t m3 = int32_t((MAG_LUT >> (((m8 >> 6u) & 3u) << 3u)) & 0xFFu);
+    return pack32(i8vec4(
+        ((s4 & 1u) != 0u) ? int8_t(-m0) : int8_t(m0),
+        ((s4 & 2u) != 0u) ? int8_t(-m1) : int8_t(m1),
+        ((s4 & 4u) != 0u) ? int8_t(-m2) : int8_t(m2),
+        ((s4 & 8u) != 0u) ? int8_t(-m3) : int8_t(m3)));
+}
+
+i32vec4 repack4(uint ib, uint iqs) {
+    const uint ib_nl = ib >> 1u;
+    const uint h     = ib & 1u;
+    const uint sub   = (h << 1u) | iqs;
+    const uint qm    = data_a[ib_nl].qm[sub];
+    const uint qs16  = (data_a[ib_nl].qs[h] >> (iqs << 4u)) & 0xFFFFu;
+    return i32vec4(
+        q3_nl_pack4( qm         & 0xFFu,  qs16         & 0xFu),
+        q3_nl_pack4((qm >>  8u) & 0xFFu, (qs16 >>  4u) & 0xFu),
+        q3_nl_pack4((qm >> 16u) & 0xFFu, (qs16 >>  8u) & 0xFu),
+        q3_nl_pack4( qm >> 24u,           qs16 >> 12u));
+}
+
+float get_d_scale(uint ib, uint iqs) {
+    const uint ib_nl = ib >> 1u;
+    const uint h     = ib & 1u;
+    return (h == 0u ? float(data_a[ib_nl].d.x) : float(data_a[ib_nl].d.y)) * (1.0f / 120.0f);
+}
+
+struct a_tile {
+    i32vec4 qs;
+    float d_scale;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    return a_tile(repack4(ib_a, iqs), get_d_scale(ib_a, iqs));
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d_scale * float(q_sum));
+}
+
+#define MMVQ_HAS_A_OUTER
+void mmvq_dot_product_cols(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint n, const uint ib_a, const uint col, const uint b_qs_idx) {
+    const i32vec4 qs_a = repack4(ib_a, b_qs_idx);
+    const float d_scale = get_d_scale(ib_a, b_qs_idx);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID_GROUPED
+        if (j < num_valid_cols) {
+#endif
+        load_b_col(j, col, b_qs_idx);
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
+        temp[j][n] += FLOAT_TYPE(float(cache_b_ds.x) * d_scale * float(q_sum));
+#ifdef MUL_MAT_ID_GROUPED
+        }
+#endif
+    }
+}
+#endif
+
 #if defined(DATA_A_Q2_0)
 struct a_tile {
     i32vec4 qs;
