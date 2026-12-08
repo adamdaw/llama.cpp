@@ -1403,6 +1403,15 @@ struct ggml_backend_vk_context {
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
+    // Cache most recent grouped-MMVID count_experts output stored in prealloc_split_k.
+    const ggml_tensor * prealloc_split_k_last_ids {};
+    uint64_t prealloc_split_k_last_n_as {};
+    uint32_t prealloc_split_k_last_group_cols {};
+    uint64_t prealloc_split_k_last_row_ids_offset {};
+    uint32_t prealloc_split_k_last_indirect_offset {};
+    uint32_t prealloc_split_k_last_indirect_wg_x {};
+    uint32_t prealloc_split_k_last_indirect_wg_z {};
+
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
     std::vector<const ggml_tensor *> unsynced_nodes_read;

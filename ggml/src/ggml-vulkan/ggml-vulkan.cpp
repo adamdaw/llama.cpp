@@ -7252,6 +7252,7 @@ void ggml_vk_matmul(
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     if (stream_k_groups != 0) {
         GGML_ASSERT(batch_stride_d == m * n);
+        ctx->prealloc_split_k_last_ids = nullptr;
         if (ctx->prealloc_split_k_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
@@ -7323,6 +7324,7 @@ void ggml_vk_matmul(
         return;
     }
 
+    ctx->prealloc_split_k_last_ids = nullptr;
     if (ctx->prealloc_split_k_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
@@ -9251,6 +9253,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     // Count how many times each expert is used
     vk_subbuffer expert_count_buf = { ctx->prealloc_split_k, 0, expert_data_size };
+    ctx->prealloc_split_k_last_ids = nullptr;
     if (ctx->prealloc_split_k_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
@@ -9394,13 +9397,13 @@ static vk_pipeline ggml_vk_mmvid_grouped_pipeline(
         group_cols = 4; group_idx = 1;
     } else if (group_cols_env == 8) {
         group_cols = 8; group_idx = 2;
-    } else if (nei1 >= 2 && nei1 <= 8 && quantize_y) {
-        if (src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0 ||
+    } else if (nei1 >= 2 && nei1 <= 8) {
+        if (quantize_y && (src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0 ||
             src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K  || src0->type == GGML_TYPE_Q6_K ||
-            src0->type == GGML_TYPE_Q3_NL) {
+            src0->type == GGML_TYPE_Q3_NL || src0->type == GGML_TYPE_IQ4_XS)) {
             group_cols = 2; group_idx = 0;
-        } else if (src0->type == GGML_TYPE_IQ4_XS) {
-            group_cols = 4; group_idx = 1;
+        } else if (!quantize_y && src0->type == GGML_TYPE_IQ3_XXS) {
+            group_cols = 2; group_idx = 0;
         }
     }
     if (group_cols == 0) {
@@ -9676,31 +9679,62 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     if (use_grouped) {
+        static const bool cache_expert_map = []() -> bool {
+            const char * env = getenv("GGML_VK_CACHE_EXPERT_MAP");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        const ggml_tensor * ids_base = ids->view_src ? ids->view_src : ids;
+        // ARGSORT / TOP_K never emit -1 skipped rows, so count_experts has no per-dst zeroing side effect.
+        const bool ids_non_negative = (ids_base->op == GGML_OP_ARGSORT || ids_base->op == GGML_OP_TOP_K);
+        const uint32_t indirect_wg_x = (uint32_t)CEIL_DIV(groups_x, dmmv_grouped->wg_denoms[0]);
+        const bool reuse_expert_map = cache_expert_map && ids_non_negative &&
+            ctx->prealloc_split_k_last_ids == ids &&
+            ctx->prealloc_split_k_last_n_as == n_as &&
+            ctx->prealloc_split_k_last_group_cols == group_cols &&
+            ctx->prealloc_split_k_last_row_ids_offset == row_ids_offset &&
+            ctx->prealloc_split_k_last_indirect_offset == indirect_offset &&
+            ctx->prealloc_split_k_last_indirect_wg_x == indirect_wg_x &&
+            ctx->prealloc_split_k_last_indirect_wg_z == groups_z;
+
         vk_subbuffer expert_count_buf = { ctx->prealloc_split_k, 0, expert_data_size };
-        if (ctx->prealloc_split_k_need_sync) {
-            ggml_vk_sync_buffers(ctx, subctx);
+        if (!reuse_expert_map) {
+            if (ctx->prealloc_split_k_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            {
+                vk_op_count_experts_push_constants cpc = {
+                    (uint32_t)nei0,
+                    (uint32_t)nei1,
+                    (uint32_t)(ids->nb[0] / ggml_type_size(ids->type)),
+                    (uint32_t)(ids->nb[1] / ggml_type_size(ids->type)),
+                    (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
+                    (uint32_t)n_as,
+                    0, 0, group_cols, (uint32_t)row_ids_offset,
+                    (uint32_t)ne01,
+                    (uint32_t)(dst_out->nb[1] / sizeof(float)),
+                    (uint32_t)(dst_out->nb[2] / sizeof(float)),
+                    indirect_offset,
+                    indirect_wg_x,
+                    groups_z
+                };
+                init_pushconst_fastdiv(cpc);
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_count_experts,
+                    { d_ids, expert_count_buf, d_D }, cpc, { 1, 1, 1 });
+            }
+            ggml_vk_sync_buffers_indirect(ctx, subctx);
+
+            if (cache_expert_map && ids_non_negative) {
+                ctx->prealloc_split_k_last_ids = ids;
+                ctx->prealloc_split_k_last_n_as = n_as;
+                ctx->prealloc_split_k_last_group_cols = group_cols;
+                ctx->prealloc_split_k_last_row_ids_offset = row_ids_offset;
+                ctx->prealloc_split_k_last_indirect_offset = indirect_offset;
+                ctx->prealloc_split_k_last_indirect_wg_x = indirect_wg_x;
+                ctx->prealloc_split_k_last_indirect_wg_z = groups_z;
+            } else {
+                ctx->prealloc_split_k_last_ids = nullptr;
+            }
         }
-        {
-            vk_op_count_experts_push_constants cpc = {
-                (uint32_t)nei0,
-                (uint32_t)nei1,
-                (uint32_t)(ids->nb[0] / ggml_type_size(ids->type)),
-                (uint32_t)(ids->nb[1] / ggml_type_size(ids->type)),
-                (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
-                (uint32_t)n_as,
-                0, 0, group_cols, (uint32_t)row_ids_offset,
-                (uint32_t)ne01,
-                (uint32_t)(dst_out->nb[1] / sizeof(float)),
-                (uint32_t)(dst_out->nb[2] / sizeof(float)),
-                indirect_offset,
-                (uint32_t)CEIL_DIV(groups_x, dmmv_grouped->wg_denoms[0]),
-                groups_z
-            };
-            init_pushconst_fastdiv(cpc);
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_count_experts,
-                { d_ids, expert_count_buf, d_D }, cpc, { 1, 1, 1 });
-        }
-        ggml_vk_sync_buffers_indirect(ctx, subctx);
 
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
@@ -10601,6 +10635,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     } else if (split_k > 1) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
 
+        ctx->prealloc_split_k_last_ids = nullptr;
         if (ctx->prealloc_split_k_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
@@ -12110,6 +12145,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 if (ctx->prealloc_split_k_need_sync) {
                     ggml_vk_sync_buffers(ctx, subctx);
                 }
+                ctx->prealloc_split_k_last_ids = nullptr;
                 out_buf = { ctx->prealloc_split_k, 0, scratch_size };
                 pc.dst_offset = 0;
                 ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
@@ -12181,6 +12217,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             if (ctx->prealloc_split_k_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
+            ctx->prealloc_split_k_last_ids = nullptr;
             vk_subbuffer scratch = { ctx->prealloc_split_k, 0, scratch_size };
             pc.dst_offset = 0;
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
@@ -14151,6 +14188,7 @@ void ggml_vk_cumsum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
 
+    ctx->prealloc_split_k_last_ids = nullptr;
     if (ctx->prealloc_split_k_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
@@ -14283,6 +14321,7 @@ void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
         vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
         vk_subbuffer temp_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
 
+        ctx->prealloc_split_k_last_ids = nullptr;
         if (ctx->prealloc_split_k_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
@@ -14828,6 +14867,7 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ggml_vk_destroy_buffer(ctx->prealloc_split_k);
         }
         ctx->prealloc_split_k = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_split_k);
+        ctx->prealloc_split_k_last_ids = nullptr;
     }
     if (ctx->prealloc_add_rms_partials == nullptr || (ctx->prealloc_size_add_rms_partials > 0 && ctx->prealloc_add_rms_partials->size < ctx->prealloc_size_add_rms_partials)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(add_partials_size: " << ctx->prealloc_add_rms_partials << ")");
@@ -15503,6 +15543,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->prealloc_y_last_pipeline_used = {};
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->prealloc_y_last_k_padded = false;
+    ctx->prealloc_split_k_last_ids = nullptr;
 
     ctx->unsynced_nodes_written.clear();
     ctx->unsynced_nodes_written_expensive.clear();
@@ -15556,6 +15597,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->prealloc_y_last_k_padded = false;
+    ctx->prealloc_split_k_last_ids = nullptr;
 
     ctx->prealloc_size_x = 0;
     ctx->prealloc_size_y = 0;
@@ -17361,6 +17403,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
     ctx->prealloc_y_last_k_padded = false;
+    ctx->prealloc_split_k_last_ids = nullptr;
 
     if (ctx->prealloc_size_add_rms_partials) {
         ggml_vk_preallocate_buffers(ctx, nullptr);
