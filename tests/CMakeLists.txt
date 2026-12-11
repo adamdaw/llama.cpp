@@ -371,6 +371,14 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
+if (NOT LLAMA_USE_SYSTEM_GGML)
+    llama_build_and_test(test-vulkan-mul-mat-id.cpp LABEL "main behavior backend" LINK ggml)
+    target_include_directories(test-vulkan-mul-mat-id PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
+endif()
+if (GGML_VULKAN)
+    llama_build(bench-qwen38-vk-moe.cpp LINK ggml ggml-vulkan)
+endif()
+
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
