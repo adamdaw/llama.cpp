@@ -9777,7 +9777,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 }
 
-static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     static const int64_t max_batch = []() -> int64_t {
         const char * env = getenv("GGML_VK_MMVID_MAX_BATCH");
         if (env && env[0] != '\0') {
@@ -9786,18 +9786,16 @@ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
         }
         return 8;
     }();
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * ids = dst->src[2];
-    // For large-M / small-K Q5_0 MoE Down_Proj, narrow BM=64, BN=16 mul_mmq_cm1_id beats
-    // ungrouped MMVID once batch >= 8 by sharing expert weights across tokens.
-    if (src0->type == GGML_TYPE_Q5_0 && src0->ne[1] >= 2048 && src0->ne[0] <= 1024 && ids->ne[1] >= 8) {
-        return false;
-    }
-    return ids->ne[1] <= max_batch && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || (src0->type == GGML_TYPE_BF16 && dst->src[1]->type == GGML_TYPE_F32) || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    static const bool density = []() {
+        const char * env = getenv("GGML_VK_MMVID_DENSITY");
+        return env && strcmp(env, "1") == 0;
+    }();
+    return density ? ggml_vk_use_mul_mat_vec_id_for_device(device->coopmat2, device->vendor_id, dst)
+                   : ggml_vk_use_mul_mat_vec_id_legacy(dst, max_batch);
 }
 
-bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
-    return ggml_vk_use_mul_mat_vec_id(cgraph->nodes[node_idx]);
+bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    return ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph->nodes[node_idx]);
 }
 
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -9807,7 +9805,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
     bool folded = false;
-    if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+    if (ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[3]);
     } else {
@@ -16424,7 +16422,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
             return false;
         }
         // mat-vec only
-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+        if (!ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
             return false;
         }
         // shaders assume the types match
@@ -16459,7 +16457,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
             return false;
         }
         // mat-vec only
-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+        if (!ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
             return false;
         }
         // shaders assume the types match
@@ -17068,7 +17066,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -18771,7 +18769,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 if (op->op == GGML_OP_MUL_MAT_ID) {
-                    if (!ggml_vk_use_mul_mat_vec_id(op)) {
+                    if (!ggml_vk_use_mul_mat_vec_id(device, op)) {
                         const ggml_tensor * ids = op->src[2];
                         // Shaders store row IDs as uint16_t slot and token indices.
                         if (ids->ne[0] > int64_t(UINT16_MAX) + 1 || ids->ne[1] > int64_t(UINT16_MAX) + 1) {
@@ -19924,7 +19922,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
         const uint64_t batch = node->ne[2] * node->ne[3];
         std::string    name  = ggml_op_name(node->op);
         if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device)) ||
-            (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
+            (node->op == GGML_OP_MUL_MAT_ID && ggml_vk_use_mul_mat_vec_id(device, node))) {
             name += "_VEC";
         }
         name += " ";
