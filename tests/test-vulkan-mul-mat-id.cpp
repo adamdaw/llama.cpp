@@ -192,6 +192,8 @@ void test_selector_unit() {
     w.type     = GGML_TYPE_Q3_NL;
     w.ne[0]    = 640;
     w.ne[1]    = 2560;
+    w.ne[2]    = 512;
+    ids.ne[0]  = 10;
     x.type     = GGML_TYPE_F32;
     for (int64_t b : { 1, 8, 9, 24, 25, 64, 65 }) {
         ids.ne[1] = b;
@@ -201,6 +203,9 @@ void test_selector_unit() {
     w.type    = GGML_TYPE_Q5_0;
     ids.ne[1] = 8;
     check_bool(ggml_vk_use_mul_mat_vec_id_legacy(&dst, 24), false, "legacy Q5_0 down exception");
+    check_bool(ggml_vk_use_mul_mat_vec_id_legacy(&dst, 8), false, "legacy max=8 Q5_0 down B=8");
+    check_bool(ggml_vk_use_mul_mat_vec_id_for_device(false, kVendorAMD, &dst), true,
+               "density Q5_0 down K640/N2560 B=8");
     ids.ne[1] = 7;
     check_bool(ggml_vk_use_mul_mat_vec_id_legacy(&dst, 24), true, "legacy Q5_0 below exception");
     w.type = GGML_TYPE_BF16;
@@ -228,6 +233,13 @@ void test_selector_unit() {
         dst.src[2]      = &ids;
         return ggml_vk_use_mul_mat_vec_id_for_device(coopmat2, vendor_id, &dst);
     };
+
+    check_bool(eval_raw_dims(false, kVendorAMD, GGML_TYPE_F16, 512, -1, 16), false,
+               "reached negative n_per_tok guard B=16");
+    check_bool(eval_raw_dims(false, kVendorAMD, GGML_TYPE_F16, -1, 10, 16), false,
+               "reached negative n_experts guard B=16");
+    check_bool(eval_raw_dims(false, kVendorAMD, GGML_TYPE_F16, -1, -1, 16), false,
+               "reached both negative dimensions B=16");
 
     const int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
     check_bool(eval_raw_dims(false, kVendorAMD, GGML_TYPE_F16, 128, 8, kMaxI64 / 2), false,
@@ -287,17 +299,17 @@ enum class fusion_mode {
 };
 
 struct runtime_case {
-    const char * name;
-    ggml_type    type_a;
-    int64_t      k;
-    int64_t      m;
-    int64_t      n_experts;
-    int64_t      n_per_tok;
-    int64_t      n_tokens;
-    bool         broadcast_src1;
-    bool         strided_ids;
-    ids_pattern  pattern;
-    fusion_mode  fusion;
+    std::string name;
+    ggml_type   type_a;
+    int64_t     k;
+    int64_t     m;
+    int64_t     n_experts;
+    int64_t     n_per_tok;
+    int64_t     n_tokens;
+    bool        broadcast_src1;
+    bool        strided_ids;
+    ids_pattern pattern;
+    fusion_mode fusion;
 };
 
 void fill_quantized_or_f32(ggml_tensor * t, const std::vector<float> & src_f32) {
@@ -311,7 +323,7 @@ void fill_quantized_or_f32(ggml_tensor * t, const std::vector<float> & src_f32) 
     std::vector<float>   imatrix;
     const float *        im_ptr = nullptr;
     if (ggml_quantize_requires_imatrix(t->type)) {
-        imatrix.assign(src_f32.size(), 1.0f);
+        imatrix.assign(cols, 1.0f);
         im_ptr = imatrix.data();
     }
     ggml_quantize_chunk(t->type, src_f32.data(), qbuf.data(), 0, rows, cols, im_ptr);
@@ -349,7 +361,7 @@ bool run_backend_graph(ggml_backend_t               backend,
         out  = ggml_add_id(ctx.get(), out, bias, ids);
     }
     if (rc.fusion == fusion_mode::MUL || rc.fusion == fusion_mode::ADD_ID_MUL) {
-        scale = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, rc.n_per_tok, 1, 1);
+        scale = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, rc.n_per_tok, rc.n_tokens, 1);
         out   = ggml_mul(ctx.get(), out, scale);
     }
 
@@ -358,7 +370,7 @@ bool run_backend_graph(ggml_backend_t               backend,
 
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
     if (!buf) {
-        fprintf(stderr, "FAIL: %s buffer allocation failed on %s\n", rc.name, ggml_backend_name(backend));
+        fprintf(stderr, "FAIL: %s buffer allocation failed on %s\n", rc.name.c_str(), ggml_backend_name(backend));
         return false;
     }
 
@@ -382,7 +394,7 @@ bool run_backend_graph(ggml_backend_t               backend,
     }
 
     if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
-        fprintf(stderr, "FAIL: %s compute failed on %s\n", rc.name, ggml_backend_name(backend));
+        fprintf(stderr, "FAIL: %s compute failed on %s\n", rc.name.c_str(), ggml_backend_name(backend));
         return false;
     }
 
@@ -479,8 +491,8 @@ void test_vulkan_runtime(ggml_backend_dev_t vk_dev) {
     for (ggml_type type : { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL,
                             GGML_TYPE_Q2_0, GGML_TYPE_Q3_NL }) {
         for (int64_t b : { 8, 9, 24, 32, 64, 65 }) {
-            cases.push_back({ ggml_type_name(type), type, 256, 64, 512, 10, b, false, false, ids_pattern::NORMAL,
-                              fusion_mode::NONE });
+            cases.push_back({ std::string(ggml_type_name(type)) + "_B" + std::to_string(b), type, 256, 64, 512, 10, b,
+                              false, false, ids_pattern::NORMAL, fusion_mode::NONE });
         }
     }
 
@@ -522,7 +534,7 @@ void test_vulkan_runtime(ggml_backend_dev_t vk_dev) {
         for (float & v : bias_f32) {
             v = dist(rng);
         }
-        std::vector<float> scale_f32(rc.n_per_tok);
+        std::vector<float> scale_f32(rc.n_per_tok * rc.n_tokens);
         for (float & v : scale_f32) {
             v = 0.5f + dist(rng);
         }
@@ -538,13 +550,20 @@ void test_vulkan_runtime(ggml_backend_dev_t vk_dev) {
             continue;
         }
         if (!vk_supported) {
-            printf("  %s: SKIP (unsupported on %s)\n", rc.name, ggml_backend_dev_name(vk_dev));
+            printf("  %s: SKIP (unsupported on %s)\n", rc.name.c_str(), ggml_backend_dev_name(vk_dev));
             continue;
         }
         if (!run_backend_graph(cpu_backend.get(), rc, w_f32, x_f32, ids_data, bias_f32, scale_f32, cpu_out,
                                cpu_supported) ||
             !cpu_supported) {
-            fprintf(stderr, "FAIL: %s CPU reference execution failed\n", rc.name);
+            fprintf(stderr, "FAIL: %s CPU reference execution failed\n", rc.name.c_str());
+            g_n_fail++;
+            continue;
+        }
+
+        if (vk_out.size() != cpu_out.size()) {
+            fprintf(stderr, "FAIL: %s output size mismatch (Vulkan=%zu, CPU=%zu)\n", rc.name.c_str(), vk_out.size(),
+                    cpu_out.size());
             g_n_fail++;
             continue;
         }
@@ -567,10 +586,11 @@ void test_vulkan_runtime(ggml_backend_dev_t vk_dev) {
         const double nmse = sum_sq_ref > 0.0 ? (sum_sq_err / sum_sq_ref) : sum_sq_err;
         const bool   ok   = !has_nonfin && (sum_sq_ref > 0.0 ? nmse <= 5e-4 : max_abs <= 1e-6);
         if (ok) {
-            printf("  %s: OK (nmse=%.3e, max_abs=%.3e)\n", rc.name, nmse, max_abs);
+            printf("  %s: OK (nmse=%.3e, max_abs=%.3e)\n", rc.name.c_str(), nmse, max_abs);
             g_n_pass++;
         } else {
-            fprintf(stderr, "FAIL: %s (nonfin=%d, nmse=%.3e, max_abs=%.3e)\n", rc.name, int(has_nonfin), nmse, max_abs);
+            fprintf(stderr, "FAIL: %s (nonfin=%d, nmse=%.3e, max_abs=%.3e)\n", rc.name.c_str(), int(has_nonfin), nmse,
+                    max_abs);
             g_n_fail++;
         }
     }

@@ -155,7 +155,7 @@ def main():
             flush=True,
         )
     print(
-        f"  => AVG: wall={sum(c_wall) / len(c_wall):.2f}s | 4-slot sum tg={sum(c_agg_tg) / len(c_agg_tg):.1f} t/s",
+        f"  => AVG: wall={sum(c_wall) / len(c_wall):.2f}s | per-slot pp={sum(c_agg_pp) / len(c_agg_pp):.1f} t/s | 4-slot sum tg={sum(c_agg_tg) / len(c_agg_tg):.1f} t/s",
         flush=True,
     )
 

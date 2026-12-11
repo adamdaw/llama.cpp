@@ -1,7 +1,7 @@
 #include "ggml-backend.h"
-#include "ggml-vulkan.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -89,7 +89,7 @@ static double bench_mul_mat_id(ggml_backend_t backend,
     }
     ggml_backend_tensor_set(ids, h_ids.data(), 0, h_ids.size() * sizeof(int32_t));
 
-    for (int i = 0; i < warmup; ++i) {
+    for (int i = 0; i < std::max(warmup, ring); ++i) {
         if (ggml_backend_graph_compute(backend, gf_ring[i % ring]) != GGML_STATUS_SUCCESS) {
             fprintf(stderr, "Graph compute failed\n");
             std::exit(1);
@@ -129,13 +129,17 @@ int main(int argc, char ** argv) {
             return strcmp(argv[i], "--help") == 0 ? 0 : 1;
         }
     }
-    ggml_backend_t backend = ggml_backend_vk_init(0);
+    ggml_backend_load_all();
+    ggml_backend_dev_t device  = ggml_backend_dev_by_name("Vulkan0");
+    ggml_backend_t     backend = device ? ggml_backend_dev_init(device, nullptr) : nullptr;
     if (!backend) {
         fprintf(stderr, "Failed to init Vulkan backend\n");
         return 1;
     }
-    printf("=== Qwen3.8-Flash-Next Exact MoE Op Benchmark (E=512, top-10, K=2560, N=640, %s) ===\n",
-           cold_dram ? "COLD-DRAM 4-layer ring" : "warm-MALL 1-layer");
+    printf(
+        "=== Qwen3.8-Flash-Next Exact MoE Op Benchmark (E=512, top-10, gate/up K=2560 N=640, down K=640 N=2560, %s) "
+        "===\n",
+        cold_dram ? "COLD-DRAM 4-layer ring" : "warm-MALL 1-layer");
     printf("Backend: %s | FORCE_MMVQ=%s | MMVID_MAX_BATCH=%s | GROUP_COLS=%s\n\n", ggml_backend_name(backend),
            getenv("GGML_VK_FORCE_MMVQ") ? getenv("GGML_VK_FORCE_MMVQ") : "unset",
            getenv("GGML_VK_MMVID_MAX_BATCH") ? getenv("GGML_VK_MMVID_MAX_BATCH") : "default(8)",

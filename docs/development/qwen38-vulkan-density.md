@@ -14,7 +14,7 @@ For E=512/top-10, density selects vector through B=64 on non-coopmat2 AMD/Intel,
 
 ## Build and correctness
 
-Configure with `GGML_VULKAN=ON`, `GGML_VULKAN_CODEGEN=ON`, `LLAMA_BUILD_TESTS=ON`, then build targets `test-vulkan-mul-mat-id`, `test-backend-ops`, and `bench-qwen38-vk-moe`. The selector test also builds with Vulkan disabled. Run:
+Configure with `GGML_VULKAN=ON`, `GGML_VULKAN_CODEGEN=ON`, `LLAMA_BUILD_TESTS=ON`, then build targets `test-vulkan-mul-mat-id`, `test-backend-ops`, and `bench-qwen38-vk-moe`. The benchmark discovers Vulkan0 through the backend registry and supports `GGML_BACKEND_DL=ON`; it links only ggml. The selector test also builds with Vulkan disabled. Run:
 
 ```sh
 build-density/bin/test-vulkan-mul-mat-id --unit-only
@@ -29,7 +29,7 @@ Unit assertions cover density and vendor boundaries, coopmat2, type restrictions
 
 `bench-qwen38-vk-moe` covers 7 quant types and 13 batches: B={1,4,6,8,9,16,20,24,32,48,64,65,128}. Gate/up uses K=2560/N=640, E=512/top-10 and broadcast input; down uses K=640/N=2560 and ten input columns. Types are IQ3_XXS/IQ4_XS/IQ2_S gate/up and Q5_0/IQ4_NL/Q2_0/Q3_NL down. Output is per-op microseconds, with no misleading aggregate combining stage12 and UD layer counts.
 
-Default routing is the original clustered Zipf-like pattern; `--distributed` selects distributed routing and `--clustered` restores the default. `--cold` rotates four distinct weight allocations; it reduces reuse but does not guarantee cold DRAM. Synthetic valid quantized weights test kernel throughput, not model quality. Q3_NL timing excludes the separate online H64 transform.
+Default routing is the original clustered Zipf-like pattern; `--distributed` selects distributed routing and `--clustered` restores the default. `--cold` rotates four distinct weight allocations and warms every ring entry before timing; it reduces reuse but does not guarantee cold DRAM. Synthetic valid quantized weights test kernel throughput, not model quality. Q3_NL timing excludes the separate online H64 transform.
 
 For each routing/cache configuration, compare separate processes with density disabled at max batch 8 and 24, then density enabled. Keep hardware, build, group columns and FORCE_MMVQ fixed. Do not infer performance from correctness runs.
 
@@ -41,14 +41,15 @@ Commands below run from the worktree. C++ commands use `distrobox enter llama-12
 
 - `cmake --build build-density --target test-vulkan-mul-mat-id bench-qwen38-vk-moe test-backend-ops -j 8`: passed, including the Vulkan backend and both new C++ sources.
 - `cmake --build build-density-cpu --target test-vulkan-mul-mat-id test-quantize-fns -j 6`: passed (Debug, Vulkan disabled).
-- `build-density-cpu/bin/test-vulkan-mul-mat-id --unit-only`: 416 selector assertions passed.
-- `ctest --test-dir build-density-cpu -R '^test-vulkan-mul-mat-id$' --output-on-failure`: 1 CTest entry passed, containing those 416 assertions; Vulkan runtime skipped in this CPU-only build.
-- Selector test compiled with `g++ -std=c++17 -O1 -g -fsanitize=undefined -fsanitize-undefined-trap-on-error -fuse-ld=bfd -Iggml/include -Iggml/src/ggml-vulkan tests/test-vulkan-mul-mat-id.cpp -Lbuild-density-cpu/bin -Wl,-rpath,$PWD/build-density-cpu/bin -lggml -lggml-base -o /var/home/adaw/.polly/scratch/pollux-qwen38-density/test-selector-ubsan`, then executed with `--unit-only`: 416 assertions passed. Only the selector/test translation unit was instrumented; trapping avoids the container's missing UBSan shared runtime.
-- Each of the three `--device Vulkan0` commands above passed on AMD Radeon 8060S (RADV STRIX_HALO): 486 checks per process = 416 selector assertions + 1 supports_op assertion + 69 CPU-versus-Vulkan graph cases, with zero skips or failures. These exercise density=1 and legacy max batch=8/24 with FORCE_MMVQ=1.
-- `build-density-cpu/bin/test-quantize-fns`: two Q3_NL checks failed (absolute quantization error 0.003108, dot-product error 0.022435). The CPU implementation, quantizers and this test are identical to base `7bfc709`; no quantization tolerances were changed.
+- `cmake -S . -B build-density-dl -G Ninja -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=bfd -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=bfd -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=bfd -DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_VULKAN_CODEGEN=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release`: configure/generate passed; dynamic-backend compilation/runtime was not run. `GGML_NATIVE=OFF` is required by this branch for dynamic backends.
+- `build-density-cpu/bin/test-vulkan-mul-mat-id --unit-only`: 421 selector assertions passed.
+- `ctest --test-dir build-density-cpu -R '^test-vulkan-mul-mat-id$' --output-on-failure`: 1 CTest entry passed, containing those 421 assertions; Vulkan runtime skipped in this CPU-only build.
+- Selector test compiled with `g++ -std=c++17 -O1 -g -fsanitize=undefined -fsanitize-undefined-trap-on-error -fuse-ld=bfd -Iggml/include -Iggml/src/ggml-vulkan tests/test-vulkan-mul-mat-id.cpp -Lbuild-density-cpu/bin -Wl,-rpath,$PWD/build-density-cpu/bin -lggml -lggml-base -o build-density-cpu/test-selector-ubsan`, then executed with `--unit-only`: 421 assertions passed. Only the selector/test translation unit was instrumented; trapping avoids the container's missing UBSan shared runtime.
+- Each of the three `--device Vulkan0` commands above passed on AMD Radeon 8060S (RADV STRIX_HALO): 491 checks per process = 421 selector assertions + 1 supports_op assertion + 69 CPU-versus-Vulkan graph cases, with zero skips or failures. These exercise density=1 and legacy max batch=8/24 with FORCE_MMVQ=1.
+- `build-density-cpu/bin/test-quantize-fns`: two Q3_NL checks failed (absolute quantization error 0.003108, dot-product error 0.022435). A fresh `git archive 7bfc70908e1dca3808282c30140d08796158c96c` source snapshot was configured with the same Debug CPU flags and built with `cmake --build <base-build> --target test-quantize-fns -j 6`. Running `<base-build>/bin/test-quantize-fns` produced byte-identical output (`diff -u` passed). No quantization code or tolerances were changed.
 - `clang-format --dry-run --Werror ggml/src/ggml-vulkan/ggml-vulkan-mul-mat-id.h tests/bench-qwen38-vk-moe.cpp tests/test-vulkan-mul-mat-id.cpp`: passed.
 - `ruff check scripts/bench-qwen38-e2e.py`, `ruff format --check scripts/bench-qwen38-e2e.py`, and `git diff --check`: passed.
-- `python3 scripts/bench-qwen38-e2e.py --help` and a mocked-HTTP invocation of `main` with an alternate URL: passed; all 14 mocked workload requests used the configured endpoint, with no network traffic.
-- `python3 /var/home/adaw/Projects/Home/agent-harness/scripts/verify_project.py --cwd .`: failed on 2050 repository-wide Ruff findings and two Python test-module import errors (missing numpy and torch). The new Python file passes its focused checks.
+- `python3 scripts/bench-qwen38-e2e.py --help` and a mocked-HTTP invocation of `main` with an alternate URL: passed; all 14 mocked workload requests used the configured endpoint, and Test C AVG printed the expected per-slot prefill rate, with no network traffic.
+- `python3 <agent-harness>/scripts/verify_project.py --cwd .`: failed on 2050 repository-wide Ruff findings and two Python test-module import errors (missing numpy and torch). The new Python file passes its focused checks.
 
 No live performance benchmarks, model loading, H64/MTP integration runs, or Pollux service/model/power changes were performed. NVIDIA, Intel and coopmat2 runtime validation remains unrun; their selector decisions are covered by CPU assertions.

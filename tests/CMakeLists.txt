@@ -376,7 +376,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     target_include_directories(test-vulkan-mul-mat-id PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan)
 endif()
 if (GGML_VULKAN)
-    llama_build(bench-qwen38-vk-moe.cpp LINK ggml ggml-vulkan)
+    llama_build(bench-qwen38-vk-moe.cpp LINK ggml)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
