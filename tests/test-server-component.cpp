@@ -1159,6 +1159,103 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_server_prompt_cache_lru_hygiene(testing & t) {
+    auto make_seq = [](llama_token base, size_t n, size_t shared_prefix = 0, llama_token prefix_base = 1000) {
+        llama_tokens toks(n);
+        for (size_t i = 0; i < n; ++i) {
+            toks[i] = i < shared_prefix ? (prefix_base + (llama_token) i) : (base + (llama_token) i);
+        }
+        return server_tokens(std::move(toks), false);
+    };
+
+    auto make_prompt = [](server_tokens toks) {
+        server_prompt p;
+        p.tokens = std::move(toks);
+        return p;
+    };
+
+    t.test("lru evicts least-recently-used instead of oldest-inserted", [&](testing & t) {
+        // 2 MiB budget: fits two 1 MiB entries, evicts LRU on the third
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 0);
+        const size_t one_mib = 1024 * 1024;
+
+        server_prompt p_a = make_prompt(make_seq(10000, 128));
+        server_prompt p_b = make_prompt(make_seq(20000, 128));
+        server_prompt p_c = make_prompt(make_seq(30000, 128));
+
+        t.assert_true("alloc A", cache.alloc(p_a, one_mib, 0) != nullptr);
+        t.assert_true("alloc B", cache.alloc(p_b, one_mib, 0) != nullptr);
+        t.assert_equal("2 entries", (size_t) 2, cache.states.size());
+
+        // Touch A (duplicate alloc returns nullptr and promotes A to MRU)
+        t.assert_true("touch A", cache.alloc(p_a, one_mib, 0) == nullptr);
+
+        // Insert C -> B (LRU) must be evicted, A (MRU) must survive
+        t.assert_true("alloc C", cache.alloc(p_c, one_mib, 0) != nullptr);
+        t.assert_equal("still 2 entries", (size_t) 2, cache.states.size());
+        t.assert_equal("1 eviction", (uint64_t) 1, cache.n_evictions);
+
+        int lcp = 0;
+        const server_prompt empty;
+        t.assert_true("A survived", cache.find_better(empty, p_a.tokens, {}, lcp) != cache.states.cend());
+        t.assert_true("B evicted",  cache.find_better(empty, p_b.tokens, {}, lcp) == cache.states.cend());
+        t.assert_true("C present",  cache.find_better(empty, p_c.tokens, {}, lcp) != cache.states.cend());
+    });
+
+    t.test("shared rubric inside large cached session matches below f_keep 0.25", [&](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 16, /*limit_tokens=*/ 0);
+
+        // 4096-token shared rubric inside a 32768-token cached session (f_keep = 0.125 < 0.25)
+        server_prompt long_sess = make_prompt(make_seq(50000, 32768, /*shared_prefix=*/ 4096));
+        t.assert_true("alloc long", cache.alloc(long_sess, 4096, 0) != nullptr);
+
+        server_tokens rubric_req = make_seq(90000, 4200, /*shared_prefix=*/ 4096);
+        const server_prompt empty;
+        int lcp = 0;
+        auto it = cache.find_better(empty, rubric_req, {}, lcp);
+        t.assert_true("matched long session despite f_keep=0.125", it != cache.states.cend());
+        t.assert_equal("lcp=4096", 4096, lcp);
+    });
+
+    t.test("prefers tighter cached entry on LCP tie and upgrades over smaller active slot", [&](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 16, /*limit_tokens=*/ 0);
+
+        // Insert 32K session first, then a distinct 5K entry sharing the same 4K rubric
+        server_prompt long_sess  = make_prompt(make_seq(50000, 32768, /*shared_prefix=*/ 4096));
+        server_prompt tight_sess = make_prompt(make_seq(60000, 5000,  /*shared_prefix=*/ 4096));
+        t.assert_true("alloc long",  cache.alloc(long_sess,  4096, 0) != nullptr);
+        t.assert_true("alloc tight", cache.alloc(tight_sess, 4096, 0) != nullptr);
+
+        server_tokens req = make_seq(70000, 4200, /*shared_prefix=*/ 4096);
+        const server_prompt empty;
+        int lcp = 0;
+        auto it = cache.find_better(empty, req, {}, lcp);
+        t.assert_true("found match", it != cache.states.cend());
+        t.assert_equal("tie-break chose tighter 5000-token entry", 5000, it->prompt.n_tokens());
+
+        // Active slot has 1000 matching tokens (f_keep = 1.0), cache has 4096 matching inside 5000 (f_keep = 0.819)
+        // Old dual-strict rule rejected this; P1 upgrades because 4096 > 1000.
+        server_prompt small_slot = make_prompt(make_seq(1000, 1000, /*shared_prefix=*/ 1000));
+        int lcp2 = 0;
+        auto it2 = cache.find_better(small_slot, req, {}, lcp2);
+        t.assert_true("upgraded from 1000 to 4096", it2 != cache.states.cend());
+        t.assert_equal("lcp2=4096", 4096, lcp2);
+    });
+
+    t.test("tiny exact-prefix prompt still matches for unit test compatibility", [&](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 4, /*limit_tokens=*/ 0);
+        server_prompt tiny = make_prompt(make_seq(100, 12));
+        t.assert_true("alloc tiny", cache.alloc(tiny, 128, 0) != nullptr);
+
+        server_tokens req = make_seq(200, 16, /*shared_prefix=*/ 12, /*prefix_base=*/ 100);
+        const server_prompt empty;
+        int lcp = 0;
+        auto it = cache.find_better(empty, req, {}, lcp);
+        t.assert_true("tiny prompt matched", it != cache.states.cend());
+        t.assert_equal("lcp=12", 12, lcp);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1177,6 +1274,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prompt_cache_lru_hygiene", test_server_prompt_cache_lru_hygiene);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);

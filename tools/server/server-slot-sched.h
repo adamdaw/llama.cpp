@@ -91,9 +91,21 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // minimum shared prefix length to override f_keep < 0.25 (e.g. shared rubric inside a long cached session)
+    int32_t min_reuse_tokens = 64;
+
+    // cumulative telemetry counters
+    uint64_t n_hits           = 0;
+    uint64_t n_evictions      = 0;
+    uint64_t n_bytes_restored = 0;
+    uint64_t t_restore_us     = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
+
+    // mark an existing entry as most-recently-used for LRU eviction
+    void touch(std::list<server_prompt_cache_state>::iterator it);
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 

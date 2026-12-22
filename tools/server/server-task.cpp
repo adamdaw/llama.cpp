@@ -1634,6 +1634,18 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_drafts_total",
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
+        }, {
+            "prompt_cache_hits_total",
+            "Total number of RAM prompt cache restores",
+            (double) prompt_cache_hits
+        }, {
+            "prompt_cache_evictions_total",
+            "Total number of RAM prompt cache LRU evictions",
+            (double) prompt_cache_evictions
+        }, {
+            "prompt_cache_restore_seconds_total",
+            "Total time spent restoring states from RAM prompt cache",
+            prompt_cache_restore_us / 1.e6
         },
     };
 
@@ -1658,6 +1670,14 @@ std::string server_task_result_metrics::to_metrics() {
             "n_busy_slots_per_decode",
             "Average number of busy slots per llama_decode() call",
             (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0)
+        }, {
+            "prompt_cache_entries",
+            "Current number of cached prompts in RAM prompt cache",
+            (double) prompt_cache_entries
+        }, {
+            "prompt_cache_bytes",
+            "Current total bytes stored in RAM prompt cache",
+            (double) prompt_cache_bytes
         },
     };
 
