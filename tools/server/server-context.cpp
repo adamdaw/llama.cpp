@@ -2751,13 +2751,17 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, pinning the root system/rubric checkpoint (>= 256 tokens)
+            auto victim = slot.prompt.checkpoints.begin();
+            if (slot.prompt.checkpoints.size() >= 2 && (*victim)->n_tokens >= 256) {
+                ++victim;
+            }
+            const auto & cur = **victim;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3192,6 +3196,13 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    if (prompt_cache) {
+                        res->prompt_cache_entries    = prompt_cache->states.size();
+                        res->prompt_cache_bytes      = prompt_cache->size();
+                        res->prompt_cache_hits       = prompt_cache->n_hits;
+                        res->prompt_cache_evictions  = prompt_cache->n_evictions;
+                        res->prompt_cache_restore_us = prompt_cache->t_restore_us;
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -4574,9 +4585,17 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // always checkpoint the first >=256-token user boundary (shared system/rubric root)
+                    // regardless of checkpoint_min_step so hybrid-GDN models can rewind to it cleanly
+                    const bool is_root_boundary =
+                            is_user_start &&
+                            n_tokens_start >= 256 &&
+                            (slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.front()->n_tokens < 256);
+
+                    // no need to create checkpoints that are too close together, unless it's the root boundary or last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
+                            is_root_boundary ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);

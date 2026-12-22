@@ -625,6 +625,12 @@ struct server_task_result_metrics : server_task_result {
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
 
+    size_t   prompt_cache_entries    = 0;
+    size_t   prompt_cache_bytes      = 0;
+    uint64_t prompt_cache_hits       = 0;
+    uint64_t prompt_cache_evictions  = 0;
+    uint64_t prompt_cache_restore_us = 0;
+
     server_metrics metrics;
 
     virtual json to_json() override;
